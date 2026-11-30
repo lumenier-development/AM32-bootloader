@@ -313,6 +313,36 @@ typedef void (*pFunction)(void);
  */
 #define ADDRESS_MAGIC_DEVINFO 0x23
 
+/*
+  private magic address (not part of the upstream protocol) for reading
+  the MCU's factory unique ID. It is kept well away from the upstream
+  magic values, which are allocated upwards from 0x20.
+
+  A client sends CMD_SET_ADDRESS with this value then CMD_READ_FLASH_SIL
+  with a length of 2*MCU_UID_LENGTH. The reply is the MCU_UID_LENGTH
+  bytes of the unique ID followed by the bitwise complement of those
+  same bytes, then the usual CRC and ACK. A longer read is zero padded.
+
+  The complement makes the reply self checking, which matters because a
+  bootloader without this feature does not fail safely:
+   - protocol version 2 and later rejects the CMD_SET_ADDRESS with a bad
+     ACK, but a read sent anyway returns bootloader code with a good CRC
+   - protocol version 1 accepts the address as a flash offset and
+     returns bootloader code with a good CRC
+  so a client must only trust a reply where the second half is the
+  complement of the first.
+
+  Only supported on MCUs where the unique ID address is known, which is
+  the STM32 family via the CMSIS UID_BASE definition. On other MCUs the
+  address gets a bad ACK, the same as an unpatched bootloader.
+ */
+#define ADDRESS_MAGIC_MCU_UID 0x3F0
+
+#ifdef UID_BASE
+#define MCU_UID_ADDRESS UID_BASE
+#define MCU_UID_LENGTH 12U
+#endif
+
 
 #define CMD_RUN             0x00
 #define CMD_PROG_FLASH      0x01
@@ -693,6 +723,13 @@ static void decodeInput()
       // deviceInfo). Lets the client read the protocol version and firmware
       // start over a 4-way link that doesn't forward the full deviceInfo.
       address = (uint32_t)(uintptr_t)&devinfo;
+#ifdef MCU_UID_ADDRESS
+    } else if (address == ADDRESS_MAGIC_MCU_UID) {
+      // client has requested the MCU unique ID. Leave the magic value in
+      // address as a marker for CMD_READ_FLASH_SIL. No real address can
+      // match it, as those are all at least 1024, and it is below
+      // APPLICATION_ADDRESS so it can never be written or erased
+#endif
     } else if (address < 1024) {
       // other addresses below 1024 are reserved for future magic values
       send_BAD_ACK();
@@ -790,7 +827,24 @@ static void decodeInput()
     uint8_t read_data[out_buffer_size + 3];        // make buffer 3 larger to fit CRC and ACK
     memset(read_data, 0, sizeof(read_data));
     //    read_flash((uint8_t*)read_data , address);                 // make sure read_flash reads two less than buffer.
-    read_flash_bin((uint8_t*)read_data, address, out_buffer_size);
+#ifdef MCU_UID_ADDRESS
+    if (address == ADDRESS_MAGIC_MCU_UID) {
+      // unique ID followed by its bitwise complement, see
+      // ADDRESS_MAGIC_MCU_UID. read_data is already zeroed, which pads
+      // any read longer than the reply
+      const uint8_t *uid = (const uint8_t *)MCU_UID_ADDRESS;
+      for (uint16_t i = 0; i < out_buffer_size && i < 2*MCU_UID_LENGTH; i++) {
+        if (i < MCU_UID_LENGTH) {
+          read_data[i] = uid[i];
+        } else {
+          read_data[i] = (uint8_t)~uid[i - MCU_UID_LENGTH];
+        }
+      }
+    } else
+#endif
+    {
+      read_flash_bin((uint8_t*)read_data, address, out_buffer_size);
+    }
 
     const uint16_t crc = crc16(read_data,out_buffer_size);
     read_data[out_buffer_size] = crc&0xFF;
